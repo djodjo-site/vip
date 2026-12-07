@@ -3,8 +3,14 @@ import os
 import json
 import re
 import io
+import html as html_lib
+from urllib.parse import quote
 import pandas as pd
+import calendar
 from zoneinfo import ZoneInfo
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
 
 # Ajoute dynamique du dossier parent dans le chemin Python
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -231,6 +237,8 @@ TRANSLATIONS = {
         "save_btn": "Enregistrer",
         "dev_col_key": "ID Technique / IP d'origine",
         "dev_col_name": "Nom Personnalisé (Ex: Porte Principale, Entrepôt...)",
+        "dev_col_last_seen": "Dernier Pointage Reçu",
+        "dev_never_seen": "Aucun pointage reçu",
         "dev_none": "Aucun terminal détecté pour l'instant. Effectuez un pointage.",
         "dev_del_confirm": "Voulez-vous vraiment supprimer ce terminal ?",
         "emp_add_title": "Enregistrer un Nouvel Employé",
@@ -326,6 +334,24 @@ TRANSLATIONS = {
         "excel_col_present": "Jours Présents",
         "excel_col_absent": "Jours Absents",
         "excel_col_late": "Jours en Retard",
+        "nav_matrix": "Grille Mensuelle",
+        "mat_page_title": "Grille Mensuelle de Pointage - Hikvision",
+        "mat_header": "Grille Mensuelle de Pointage",
+        "mat_sheet_title": "Fiche de Pointage / Présence",
+        "mat_period": "Période :",
+        "mat_edit_date": "Date d'édition :",
+        "mat_badge": "Matricule :",
+        "mat_name": "Nom :",
+        "mat_dept": "Département :",
+        "mat_all_depts": "Tous les départements",
+        "mat_search_label": "Nom ou Matricule",
+        "mat_search_ph": "Rechercher par nom ou matricule...",
+        "mat_reset": "Réinitialiser",
+        "mat_legend": "Légende :",
+        "mat_leg_ontime": "Entrée & sortie à l'heure",
+        "mat_leg_sunday": "Dimanche",
+        "mat_leg_holiday": "Jour férié",
+        "mat_leg_other": "Retard / Sortie anticipée / Incomplet",
     },
     "en": {
         "login_title": "HR Login - Hikvision",
@@ -386,6 +412,8 @@ TRANSLATIONS = {
         "save_btn": "Save",
         "dev_col_key": "Technical ID / Source IP",
         "dev_col_name": "Friendly Name (e.g. Main Door, Warehouse...)",
+        "dev_col_last_seen": "Last Punch Received",
+        "dev_never_seen": "No punch received yet",
         "dev_none": "No device detected yet. Perform a punch.",
         "dev_del_confirm": "Are you sure you want to delete this device?",
         "emp_add_title": "Register a New Employee",
@@ -481,6 +509,24 @@ TRANSLATIONS = {
         "excel_col_present": "Present Days",
         "excel_col_absent": "Absent Days",
         "excel_col_late": "Late Days",
+        "nav_matrix": "Monthly Grid",
+        "mat_page_title": "Monthly Attendance Grid - Hikvision",
+        "mat_header": "Monthly Attendance Grid",
+        "mat_sheet_title": "Attendance Record Sheet",
+        "mat_period": "Period:",
+        "mat_edit_date": "Issue Date:",
+        "mat_badge": "Employee ID:",
+        "mat_name": "Name:",
+        "mat_dept": "Department:",
+        "mat_all_depts": "All departments",
+        "mat_search_label": "Name or Employee ID",
+        "mat_search_ph": "Search by name or employee ID...",
+        "mat_reset": "Reset",
+        "mat_legend": "Legend:",
+        "mat_leg_ontime": "On-time check-in & check-out",
+        "mat_leg_sunday": "Sunday",
+        "mat_leg_holiday": "Public holiday",
+        "mat_leg_other": "Late / Early departure / Incomplete",
     },
 }
 
@@ -497,6 +543,10 @@ def get_lang(request: Request, lang_cookie: str = None) -> str:
 
 def tr(key: str, lang: str = "fr") -> str:
     return TRANSLATIONS.get(lang, TRANSLATIONS["fr"]).get(key, TRANSLATIONS["fr"].get(key, key))
+
+
+def esc(val) -> str:
+    return html_lib.escape(str(val or ""), quote=True)
 
 
 def lang_switcher_html(lang: str = "fr") -> str:
@@ -553,6 +603,20 @@ DEFAULT_HOURLY_RATE = float(os.getenv("ATTENDANCE_DEFAULT_HOURLY_RATE", "0.0"))
 DEFAULT_OT_MULTIPLIER = float(os.getenv("ATTENDANCE_DEFAULT_OT_MULTIPLIER", "1.5"))
 SALARY_CURRENCY = os.getenv("ATTENDANCE_SALARY_CURRENCY", "CDF")
 ALLOWED_CURRENCIES = ("CDF", "USD", "EUR")
+LOCAL_TZ = ZoneInfo("Africa/Kinshasa")
+
+# Jours fériés fixes (mois, jour) - RDC
+FIXED_ANNUAL_HOLIDAYS = {
+    (1, 1): "Nouvel An",
+    (1, 4): "Martyrs de l'Indépendance",
+    (1, 16): "Héros National Laurent-Désiré Kabila",
+    (1, 17): "Héros National Patrice Emery Lumumba",
+    (5, 1): "Fête du Travail",
+    (5, 17): "Journée des Forces Armées",
+    (6, 30): "Fête de l'Indépendance",
+    (8, 1): "Fête des Parents",
+    (12, 25): "Noël",
+}
 
 
 def _coerce_currency(val, default_currency: str = None) -> str:
@@ -568,9 +632,9 @@ def currency_options_html(selected_currency: str = None) -> str:
     options = []
     for curr in ALLOWED_CURRENCIES:
         sel = "selected" if curr == active else ""
-        options.append(f'<option value="{curr}" {sel}>{curr}</option>')
+        options.append(f'<option value="{esc(curr)}" {sel}>{esc(curr)}</option>')
     if active not in ALLOWED_CURRENCIES:
-        options.append(f'<option value="{active}" selected>{active}</option>')
+        options.append(f'<option value="{esc(active)}" selected>{esc(active)}</option>')
     return "\n".join(options)
 
 
@@ -657,6 +721,20 @@ def init_database_tables():
                 )
             """)
 
+            # Nettoyage éventuel des doublons exacts avant création de l'index unique (mode hors-ligne / rejeu)
+            cursor.execute("""
+                DELETE FROM attendance_raw_logs a
+                USING attendance_raw_logs b
+                WHERE a.id > b.id
+                  AND a.badge_or_card_id = b.badge_or_card_id
+                  AND a.punch_timestamp = b.punch_timestamp
+                  AND COALESCE(a.device_id, '') = COALESCE(b.device_id, '')
+            """)
+            cursor.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_attendance_raw_logs_event
+                ON attendance_raw_logs (badge_or_card_id, punch_timestamp, device_id)
+            """)
+
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS devices_mapping (
                     device_key VARCHAR(100) PRIMARY KEY,
@@ -708,6 +786,14 @@ def init_database_tables():
                 FROM employees
                 WHERE schedule_id IS NOT NULL
                 ON CONFLICT DO NOTHING
+            """)
+
+            # Table des jours fériés configurables (en plus des jours fériés fixes annuels)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS public_holidays (
+                    holiday_date DATE PRIMARY KEY,
+                    label VARCHAR(150) NOT NULL
+                )
             """)
 
         conn.commit()
@@ -818,6 +904,53 @@ def shift_departure_limit(shift: dict) -> datetime:
     return min(shift["end"] + MAX_LATE_DEPARTURE, next_arrival)
 
 
+def evaluate_shift_compliance(
+    check_in: datetime,
+    check_out: datetime,
+    shift: dict
+) -> dict:
+    """
+    Évalue de manière centralisée la conformité d'un shift :
+    - is_complete : True si arrivée et sortie distinctes sont présentes
+    - is_arrival_valid : True si arrivée <= début + tolérance
+    - is_departure_valid : True si sortie >= fin prévue du shift
+    - is_compliant : True si complet, à l'heure à l'arrivée et au départ
+    """
+    sched_start_dt = shift["start"]
+    sched_end_dt = shift["end"]
+    tolerance = shift.get("tolerance", 30)
+    is_overnight = shift.get("is_overnight", False)
+    max_arrival_dt = sched_start_dt + timedelta(minutes=tolerance)
+
+    if not check_in:
+        return {
+            "is_complete": False,
+            "is_arrival_valid": False,
+            "is_departure_valid": False,
+            "is_compliant": False,
+        }
+
+    is_arrival_valid = check_in <= max_arrival_dt
+
+    if not check_out or check_out <= check_in:
+        return {
+            "is_complete": False,
+            "is_arrival_valid": is_arrival_valid,
+            "is_departure_valid": False,
+            "is_compliant": False,
+        }
+
+    check_out_dt = check_out + timedelta(days=1) if (is_overnight and check_out < check_in) else check_out
+    is_departure_valid = check_out_dt >= sched_end_dt
+
+    return {
+        "is_complete": True,
+        "is_arrival_valid": is_arrival_valid,
+        "is_departure_valid": is_departure_valid,
+        "is_compliant": bool(is_arrival_valid and is_departure_valid),
+    }
+
+
 def load_employee_schedules_map(cursor) -> dict:
     """Charge tous les horaires assignés à chaque employé par matricule."""
     sched_map = {}
@@ -860,12 +993,46 @@ def load_employee_pay_map(cursor) -> dict:
     return pay_map
 
 
+def load_holidays_map(cursor, start_date: date, end_date: date) -> dict[date, str]:
+    """
+    Charge les jours fériés sur l'intervalle [start_date, end_date] :
+    - Combine les jours fériés annuels fixes (FIXED_ANNUAL_HOLIDAYS)
+    - Et les jours fériés enregistrés dans la table public_holidays
+    """
+    holidays: dict[date, str] = {}
+    cur = start_date
+    while cur <= end_date:
+        key_md = (cur.month, cur.day)
+        if key_md in FIXED_ANNUAL_HOLIDAYS:
+            holidays[cur] = FIXED_ANNUAL_HOLIDAYS[key_md]
+        cur += timedelta(days=1)
+
+    try:
+        cursor.execute(
+            """
+            SELECT holiday_date, label
+            FROM public_holidays
+            WHERE holiday_date BETWEEN %s AND %s
+            """,
+            (start_date, end_date),
+        )
+        for row in cursor.fetchall():
+            h_date = row["holiday_date"]
+            if isinstance(h_date, datetime):
+                h_date = h_date.date()
+            holidays[h_date] = row["label"]
+    except Exception:
+        pass
+
+    return holidays
+
+
 def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None, end_date_str: str = None):
     """
     Regroupe les pointages en shifts, employé par employé et dans l'ordre chronologique.
-    Le premier pointage fixe l'horaire ; les suivants restent dans ce shift jusqu'à
-    sa limite de sortie. Chaque groupe conserve son horaire dans "shift".
-    La date d'un shift est celle de son début (un shift de nuit appartient au soir).
+    - Ignore les doublons consécutifs dans la fenêtre DUPLICATE_PUNCH_WINDOW (comparé au dernier pointage retenu).
+    - Le premier pointage fixe l'horaire ; les suivants restent dans ce shift jusqu'à sa limite de sortie.
+    - La date d'un shift est celle de son début (un shift de nuit appartient au soir).
     """
     sorted_logs = sorted(raw_logs, key=lambda r: r["exact_punch"])
     grouped = {}
@@ -874,7 +1041,15 @@ def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None,
     for r in sorted_logs:
         badge = r["badge_or_card_id"]
         ts = r["exact_punch"]
+        if not badge or ts is None:
+            continue
+
         group = open_groups.get(badge)
+
+        if group is not None and ts <= shift_departure_limit(group["shift"]):
+            last_ts = group["timestamps"][-1][1]
+            if timedelta(0) <= (ts - last_ts) <= DUPLICATE_PUNCH_WINDOW:
+                continue
 
         if group is None or ts > shift_departure_limit(group["shift"]):
             assigned_list = list(emp_scheds_lookup.get(badge) or [])
@@ -898,8 +1073,6 @@ def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None,
                 "timestamps": [],
             })
             open_groups[badge] = group
-        elif ts - group["timestamps"][0][1] <= DUPLICATE_PUNCH_WINDOW:
-            continue
 
         group["timestamps"].append((r.get("id"), ts, r.get("device_id")))
 
@@ -912,6 +1085,152 @@ def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None,
         }
 
     return grouped
+
+
+def build_monthly_matrix_data(
+    cursor,
+    start_date_str: str,
+    end_date_str: str,
+    unknown_label: str = "Inconnu",
+    department_filter: str = None,
+    search_filter: str = None,
+):
+    """
+    Construit la grille matricielle (employés x jours de la période) :
+    - Liste ordonnée des dates de start_date à end_date (jusqu'à 31 jours)
+    - Liste des départements distincts pour le filtre
+    - Dictionnaire des jours fériés sur la période
+    - Pour chaque employé filtré, ses pointages et son statut de ponctualité par jour :
+      {"in": "07:55", "out": "17:05", "is_ontime": True}
+    """
+    s_date = _parse_iso_date(start_date_str)
+    e_date = _parse_iso_date(end_date_str)
+    if e_date < s_date:
+        e_date = s_date
+
+    days_list = []
+    cur = s_date
+    while cur <= e_date and len(days_list) < 31:
+        days_list.append(cur)
+        cur += timedelta(days=1)
+
+    holidays_map = load_holidays_map(cursor, s_date, days_list[-1] if days_list else e_date)
+    emp_scheds_lookup = load_employee_schedules_map(cursor)
+
+    # Liste des départements existants pour alimenter le menu déroulant
+    cursor.execute("""
+        SELECT DISTINCT TRIM(department) AS dept
+        FROM employees
+        WHERE department IS NOT NULL AND TRIM(department) <> ''
+        ORDER BY dept ASC
+    """)
+    departments_list = [row["dept"] for row in cursor.fetchall()]
+
+    # Requête employés avec filtres département et recherche nom/matricule
+    emp_sql = """
+        SELECT badge_or_card_id, first_name, last_name, department
+        FROM employees
+        WHERE COALESCE(is_active, TRUE) = TRUE
+    """
+    emp_params = []
+    clean_dept = (department_filter or "").strip()
+    clean_search = (search_filter or "").strip()
+
+    if clean_dept:
+        emp_sql += " AND TRIM(COALESCE(department, '')) = %s"
+        emp_params.append(clean_dept)
+
+    if clean_search:
+        like_term = f"%{clean_search}%"
+        emp_sql += """
+            AND (
+                badge_or_card_id ILIKE %s
+                OR COALESCE(first_name, '') ILIKE %s
+                OR COALESCE(last_name, '') ILIKE %s
+                OR (COALESCE(first_name, '') || ' ' || COALESCE(last_name, '')) ILIKE %s
+            )
+        """
+        emp_params.extend([like_term, like_term, like_term, like_term])
+
+    emp_sql += " ORDER BY badge_or_card_id ASC"
+    cursor.execute(emp_sql, tuple(emp_params))
+    employees_rows = cursor.fetchall()
+
+    extended_start = (s_date - timedelta(days=2)).isoformat()
+    extended_end = (e_date + timedelta(days=1)).isoformat()
+
+    cursor.execute("""
+        SELECT
+            l.id,
+            l.badge_or_card_id,
+            COALESCE(e.first_name, %s) as first_name,
+            COALESCE(e.last_name, '') as last_name,
+            COALESCE(e.department, '-') as department,
+            s.start_time as schedule_start,
+            s.end_time as schedule_end,
+            s.late_tolerance_minutes,
+            DATE(l.punch_timestamp) as punch_date,
+            l.punch_timestamp as exact_punch,
+            l.device_id
+        FROM attendance_raw_logs l
+        LEFT JOIN employees e ON l.badge_or_card_id = e.badge_or_card_id
+        LEFT JOIN work_schedules s ON e.schedule_id = s.id
+        WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
+        ORDER BY l.punch_timestamp ASC
+    """, (unknown_label, extended_start, extended_end))
+    raw_logs = cursor.fetchall()
+
+    grouped_shifts = group_logs_by_shift(raw_logs, emp_scheds_lookup, s_date.isoformat(), e_date.isoformat())
+
+    matrix = {}
+    for emp in employees_rows:
+        b = emp["badge_or_card_id"]
+        matrix[b] = {
+            "badge": b,
+            "name": f"{emp.get('first_name') or ''} {emp.get('last_name') or ''}".strip(),
+            "department": emp.get("department") or "-",
+            "days": {}
+        }
+
+    has_active_filter = bool(clean_dept or clean_search)
+
+    for _, info in grouped_shifts.items():
+        b = info["badge_or_card_id"]
+        emp_dept = info.get("department") or "-"
+        emp_name = f"{info.get('first_name') or ''} {info.get('last_name') or ''}".strip()
+
+        if b not in matrix:
+            # Si un filtre est actif, on n'ajoute pas les badges inconnus qui ne correspondent pas aux critères
+            if has_active_filter:
+                if clean_dept and emp_dept.strip() != clean_dept:
+                    continue
+                if clean_search and (
+                    clean_search.lower() not in str(b).lower()
+                    and clean_search.lower() not in emp_name.lower()
+                ):
+                    continue
+            matrix[b] = {
+                "badge": b,
+                "name": emp_name,
+                "department": emp_dept,
+                "days": {}
+            }
+
+        sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
+        cin = sorted_ts[0][1]
+        cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
+        shift = info["shift"]
+        compliance = evaluate_shift_compliance(cin, cout, shift)
+
+        p_date = info["punch_date"]
+        matrix[b]["days"][p_date] = {
+            "in": cin.strftime("%H:%M") if cin else "",
+            "out": cout.strftime("%H:%M") if cout else "",
+            "is_ontime": bool(compliance["is_compliant"]),
+            "is_complete": bool(compliance["is_complete"]),
+        }
+
+    return days_list, list(matrix.values()), s_date, e_date, departments_list, holidays_map
 
 
 def compute_service_and_overtime(
@@ -976,6 +1295,46 @@ def format_duration_hm(total_seconds: int) -> str:
     return f"{hrs}h {mins:02d}m"
 
 
+def extract_event_timestamp(payload_obj, raw_text: str) -> datetime:
+    """
+    Extrait l'horodatage réel de l'événement envoyé par le terminal Hikvision
+    (utile notamment lors d'un renvoi après coupure réseau).
+    Repli sur l'heure locale Africa/Kinshasa si absent ou invalide.
+    """
+    candidates = []
+
+    def collect_dt(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k in ("dateTime", "time", "eventTime", "punchTime") and isinstance(v, str) and v.strip():
+                    candidates.append(v.strip())
+                else:
+                    collect_dt(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                collect_dt(item)
+
+    if isinstance(payload_obj, (dict, list)):
+        collect_dt(payload_obj)
+
+    for m in re.findall(r'"(?:dateTime|eventTime|punchTime)"\s*:\s*"([^"]+)"', raw_text):
+        candidates.append(m.strip())
+
+    for m_xml in re.findall(r'<(?:dateTime|eventTime|punchTime)>([^<]+)</(?:dateTime|eventTime|punchTime)>', raw_text):
+        candidates.append(m_xml.strip())
+
+    for raw_dt in candidates:
+        try:
+            dt = datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(LOCAL_TZ).replace(tzinfo=None)
+            return dt
+        except Exception:
+            continue
+
+    return datetime.now(LOCAL_TZ).replace(tzinfo=None)
+
+
 @app.on_event("startup")
 async def startup_event():
     init_database_tables()
@@ -984,7 +1343,7 @@ async def startup_event():
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request, error: str = None, lang: str = Cookie(None)):
     current_lang = get_lang(request, lang)
-    error_html = f'<div class="alert alert-danger py-2 mb-3 text-center small">{error}</div>' if error else ''
+    error_html = f'<div class="alert alert-danger py-2 mb-3 text-center small">{esc(error)}</div>' if error else ''
     html_content = f"""
     <!DOCTYPE html>
     <html lang="{current_lang}">
@@ -1091,18 +1450,10 @@ async def logout():
     return response
 
 
-@app.get("/supervisor", response_class=HTMLResponse)
-async def supervisor_export_page(request: Request, start_date: str = None, end_date: str = None, drh_session: str = Cookie(None), lang: str = Cookie(None)):
-    role = get_session_role(drh_session)
-    if not role:
-        return RedirectResponse(url="/login", status_code=303)
-    if role != "drh" and role != "supervisor":
-        return RedirectResponse(url="/login", status_code=303)
-
-    current_lang = get_lang(request, lang)
+def render_restricted_export_page(current_lang: str, start_date: str = None, end_date: str = None) -> HTMLResponse:
     today_str = date.today().isoformat()
-    start_date = start_date or today_str
-    end_date = end_date or today_str
+    start_date = esc(start_date or today_str)
+    end_date = esc(end_date or today_str)
 
     html_content = f"""
     <!DOCTYPE html>
@@ -1213,6 +1564,14 @@ async def supervisor_export_page(request: Request, start_date: str = None, end_d
     return HTMLResponse(content=html_content)
 
 
+@app.get("/supervisor", response_class=HTMLResponse)
+async def supervisor_export_page(request: Request, start_date: str = None, end_date: str = None, drh_session: str = Cookie(None), lang: str = Cookie(None)):
+    role = get_session_role(drh_session)
+    if not role or role not in ("drh", "supervisor"):
+        return RedirectResponse(url="/login", status_code=303)
+    return render_restricted_export_page(get_lang(request, lang), start_date, end_date)
+
+
 @app.get("/viewer-export", response_class=HTMLResponse)
 async def viewer_export_page(request: Request, start_date: str = None, end_date: str = None, drh_session: str = Cookie(None), lang: str = Cookie(None)):
     role = get_session_role(drh_session)
@@ -1222,116 +1581,7 @@ async def viewer_export_page(request: Request, start_date: str = None, end_date:
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "drh":
         return RedirectResponse(url="/", status_code=303)
-
-    current_lang = get_lang(request, lang)
-    today_str = date.today().isoformat()
-    start_date = start_date or today_str
-    end_date = end_date or today_str
-
-    html_content = f"""
-    <!DOCTYPE html>
-    <html lang="{current_lang}">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>{tr("sup_page_title", current_lang)}</title>
-        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-        <style>
-            :root {{
-                --hik-red: #D71920;
-                --hik-red-dark: #B01218;
-                --hik-grey: #58595B;
-                --hik-dark: #232527;
-                --hik-bg: #F4F5F7;
-            }}
-            body {{
-                background-color: var(--hik-bg);
-                font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            }}
-            .navbar {{
-                background: linear-gradient(135deg, #232527 0%, #3A3D40 100%) !important;
-                border-bottom: 3px solid var(--hik-red);
-            }}
-            .btn-primary {{
-                background-color: var(--hik-red) !important;
-                border-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
-            .btn-primary:hover, .btn-primary:focus {{
-                background-color: var(--hik-red-dark) !important;
-                border-color: var(--hik-red-dark) !important;
-            }}
-            .bg-primary {{
-                background-color: var(--hik-red) !important;
-            }}
-            .card {{
-                border: none;
-                border-radius: 12px;
-                box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);
-            }}
-        </style>
-    </head>
-    <body>
-        <nav class="navbar navbar-dark shadow-sm py-3">
-            <div class="container-fluid px-4">
-                <span class="navbar-brand mb-0 h5 fw-bold"><i class="fa-solid fa-file-export me-2"></i> {tr("sup_header", current_lang)}</span>
-                <div class="d-flex align-items-center gap-2">
-                    {lang_switcher_html(current_lang)}
-                    <a href="/logout" class="btn btn-danger btn-sm px-3 ms-1"><i class="fa-solid fa-right-from-bracket me-1"></i> {tr("nav_logout", current_lang)}</a>
-                </div>
-            </div>
-        </nav>
-
-        <div class="container my-5" style="max-width: 640px;">
-            <div class="card shadow-sm">
-                <div class="card-header bg-primary text-white py-3">
-                    <h5 class="mb-0 fs-6 fw-bold"><i class="fa-solid fa-file-excel me-2"></i> {tr("sup_heading", current_lang)}</h5>
-                </div>
-                <div class="card-body p-4">
-                    <p class="text-muted small mb-4">{tr("sup_subtitle", current_lang)}</p>
-                    <form method="GET" action="/reports/export/excel" class="row g-3">
-                        <input type="hidden" name="device_id" value="ALL">
-                        <div class="col-md-6">
-                            <label class="form-label text-secondary small fw-bold">{tr("start_date", current_lang)}</label>
-                            <input type="date" class="form-control" name="start_date" value="{start_date}" required>
-                        </div>
-                        <div class="col-md-6">
-                            <label class="form-label text-secondary small fw-bold">{tr("end_date", current_lang)}</label>
-                            <input type="date" class="form-control" name="end_date" value="{end_date}" required>
-                        </div>
-                        <div class="col-12 pt-2">
-                            <button type="submit" class="btn btn-success w-100 py-2 fw-semibold shadow-sm">
-                                <i class="fa-solid fa-file-excel me-2"></i> {tr("sup_export_btn", current_lang)}
-                            </button>
-                        </div>
-                    </form>
-                    <hr class="my-4">
-                    <form method="GET" action="/summary/export/excel" class="row g-3">
-                        <div class="col-md-6">
-                            <label class="form-label text-secondary small fw-bold">{tr("start_date", current_lang)}</label>
-                            <input type="date" class="form-control" name="start_date" value="{start_date}" required>
-                        </div>
-                        <div class="col-md-6">
-                            <label class="form-label text-secondary small fw-bold">{tr("end_date", current_lang)}</label>
-                            <input type="date" class="form-control" name="end_date" value="{end_date}" required>
-                        </div>
-                        <div class="col-12 pt-1">
-                            <button type="submit" class="btn btn-primary w-100 py-2 fw-semibold shadow-sm">
-                                <i class="fa-solid fa-file-excel me-2"></i> {tr("export_summary_excel", current_lang)}
-                            </button>
-                        </div>
-                    </form>
-                    <div class="alert alert-secondary mt-4 mb-0 py-2 small text-center">
-                        <i class="fa-solid fa-lock me-1"></i> {tr("sup_notice", current_lang)}
-                    </div>
-                </div>
-            </div>
-        </div>
-    </body>
-    </html>
-    """
-    return HTMLResponse(content=html_content)
+    return render_restricted_export_page(get_lang(request, lang), start_date, end_date)
 
 
 @app.head("/")
@@ -1380,18 +1630,24 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                 conn.rollback()
                 schedules = []
 
-            cursor.execute("SELECT DISTINCT device_id FROM attendance_raw_logs WHERE device_id IS NOT NULL")
-            raw_devs = [row['device_id'] for row in cursor.fetchall()]
+            cursor.execute("""
+                SELECT device_id, MAX(punch_timestamp) AS last_punch
+                FROM attendance_raw_logs
+                WHERE device_id IS NOT NULL
+                GROUP BY device_id
+            """)
+            last_punch_map = {row['device_id']: row['last_punch'] for row in cursor.fetchall()}
 
             cursor.execute("SELECT * FROM devices_mapping")
             mappings = {row['device_key']: row['friendly_name'] for row in cursor.fetchall()}
 
-            all_keys = set(raw_devs).union(set(mappings.keys()))
+            all_keys = sorted(set(last_punch_map.keys()).union(set(mappings.keys())))
 
             for dev in all_keys:
                 devices.append({
                     "key": dev,
-                    "name": mappings.get(dev, dev)
+                    "name": mappings.get(dev, dev),
+                    "last_punch": last_punch_map.get(dev),
                 })
 
     except Exception as e:
@@ -1410,9 +1666,9 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
 
     alert_html = ""
     if error:
-        alert_html = f'<div class="alert alert-danger alert-dismissible fade show" role="alert"><i class="fa-solid fa-circle-exclamation me-2"></i>{error}<button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>'
+        alert_html = f'<div class="alert alert-danger alert-dismissible fade show" role="alert"><i class="fa-solid fa-circle-exclamation me-2"></i>{esc(error)}<button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>'
     elif success:
-        alert_html = f'<div class="alert alert-success alert-dismissible fade show" role="alert"><i class="fa-solid fa-circle-check me-2"></i>{success}<button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>'
+        alert_html = f'<div class="alert alert-success alert-dismissible fade show" role="alert"><i class="fa-solid fa-circle-check me-2"></i>{esc(success)}<button type="button" class="btn-close" data-bs-dismiss="alert"></button></div>'
 
     emp_rows_html = ""
     if employees:
@@ -1422,7 +1678,7 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
             assigned = emp.get('assigned_schedules') or []
             if assigned:
                 sched_badges = " ".join(
-                    f'<span class="badge bg-light text-dark border mb-1">{s["name"]} ({str(s["start_time"])[:5]}-{str(s["end_time"])[:5]})</span>'
+                    f'<span class="badge bg-light text-dark border mb-1">{esc(s["name"])} ({str(s["start_time"])[:5]}-{str(s["end_time"])[:5]})</span>'
                     for s in assigned
                 )
             else:
@@ -1430,18 +1686,19 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
             rate_val = _coerce_float(emp.get('hourly_rate'), DEFAULT_HOURLY_RATE)
             mult_val = _coerce_float(emp.get('overtime_multiplier'), DEFAULT_OT_MULTIPLIER)
             curr_val = _coerce_currency(emp.get('salary_currency'), SALARY_CURRENCY)
-            rate_display = f'<span class="small fw-semibold">{rate_val:g} {curr_val}/h</span><br><span class="text-muted small">Sup ×{mult_val:g}</span>'
+            rate_display = f'<span class="small fw-semibold">{rate_val:g} {esc(curr_val)}/h</span><br><span class="text-muted small">Sup ×{mult_val:g}</span>'
+            badge_enc = quote(str(emp['badge_or_card_id']), safe='')
             emp_rows_html += f"""
                 <tr class="emp-row">
-                    <td class="ps-3"><code>{emp['badge_or_card_id']}</code></td>
-                    <td class="fw-semibold">{emp['first_name']} {emp['last_name']}</td>
-                    <td>{emp.get('department') or '-'}</td>
+                    <td class="ps-3"><code>{esc(emp['badge_or_card_id'])}</code></td>
+                    <td class="fw-semibold">{esc(emp['first_name'])} {esc(emp['last_name'])}</td>
+                    <td>{esc(emp.get('department') or '-')}</td>
                     <td>{rate_display}</td>
                     <td>{sched_badges}</td>
                     <td>{status_badge}</td>
                     <td class="pe-3 text-end">
-                        <a href="/employees/edit/{emp['badge_or_card_id']}" class="btn btn-sm btn-outline-primary me-1" title="{tr("emp_edit_header", current_lang)}"><i class="fa-solid fa-pen-to-square"></i></a>
-                        <a href="/employees/delete/{emp['badge_or_card_id']}" class="btn btn-sm btn-outline-danger" title="{tr("action", current_lang)}" onclick="return confirm('{tr("emp_del_confirm", current_lang)}');"><i class="fa-solid fa-trash"></i></a>
+                        <a href="/employees/edit/{badge_enc}" class="btn btn-sm btn-outline-primary me-1" title="{tr("emp_edit_header", current_lang)}"><i class="fa-solid fa-pen-to-square"></i></a>
+                        <a href="/employees/delete/{badge_enc}" class="btn btn-sm btn-outline-danger" title="{tr("action", current_lang)}" onclick="return confirm('{tr("emp_del_confirm", current_lang)}');"><i class="fa-solid fa-trash"></i></a>
                     </td>
                 </tr>
             """
@@ -1456,10 +1713,10 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
     sched_options_html = ""
     for idx_s, s in enumerate(schedules):
         sel_attr = "selected" if idx_s == 0 else ""
-        sched_options_html += f'<option value="{s["id"]}" {sel_attr}>{s["name"]} ({str(s["start_time"])[:5]} - {str(s["end_time"])[:5]})</option>'
+        sched_options_html += f'<option value="{s["id"]}" {sel_attr}>{esc(s["name"])} ({str(s["start_time"])[:5]} - {str(s["end_time"])[:5]})</option>'
         sched_rows_html += f"""
             <tr>
-                <td class="ps-3 fw-semibold">{s['name']}</td>
+                <td class="ps-3 fw-semibold">{esc(s['name'])}</td>
                 <td><span class="badge bg-primary bg-opacity-10 text-primary">{str(s['start_time'])[:5]}</span></td>
                 <td><span class="badge bg-secondary bg-opacity-10 text-secondary">{str(s['end_time'])[:5]}</span></td>
                 <td>{s['late_tolerance_minutes']} min</td>
@@ -1472,23 +1729,31 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
     dev_rows_html = ""
     if devices:
         for d in devices:
+            dev_enc = quote(str(d['key']), safe='')
+            lp = d.get('last_punch')
+            if lp:
+                lp_str = lp.strftime("%Y-%m-%d %H:%M:%S") if isinstance(lp, datetime) else str(lp)
+                lp_badge = f'<span class="badge bg-success bg-opacity-10 text-success"><i class="fa-solid fa-clock me-1"></i>{esc(lp_str)}</span>'
+            else:
+                lp_badge = f'<span class="text-muted small fst-italic">{tr("dev_never_seen", current_lang)}</span>'
             dev_rows_html += f"""
                 <tr>
-                    <td class="ps-3"><code>{d['key']}</code></td>
+                    <td class="ps-3"><code>{esc(d['key'])}</code></td>
                     <td>
                         <form action="/devices/rename" method="POST" class="d-flex gap-2">
-                            <input type="hidden" name="device_key" value="{d['key']}">
-                            <input type="text" class="form-control form-control-sm" name="friendly_name" value="{d['name']}" required>
+                            <input type="hidden" name="device_key" value="{esc(d['key'])}">
+                            <input type="text" class="form-control form-control-sm" name="friendly_name" value="{esc(d['name'])}" required>
                             <button type="submit" class="btn btn-sm btn-success text-nowrap"><i class="fa-solid fa-floppy-disk"></i> {tr("save_btn", current_lang)}</button>
                         </form>
                     </td>
+                    <td>{lp_badge}</td>
                     <td class="text-end pe-3">
-                        <a href="/devices/delete/{d['key']}" class="btn btn-sm btn-outline-danger" title="{tr("action", current_lang)}" onclick="return confirm('{tr("dev_del_confirm", current_lang)}');"><i class="fa-solid fa-trash"></i></a>
+                        <a href="/devices/delete/{dev_enc}" class="btn btn-sm btn-outline-danger" title="{tr("action", current_lang)}" onclick="return confirm('{tr("dev_del_confirm", current_lang)}');"><i class="fa-solid fa-trash"></i></a>
                     </td>
                 </tr>
             """
     else:
-        dev_rows_html = f'<tr><td colspan="3" class="text-center py-3 text-muted">{tr("dev_none", current_lang)}</td></tr>'
+        dev_rows_html = f'<tr><td colspan="4" class="text-center py-3 text-muted">{tr("dev_none", current_lang)}</td></tr>'
 
     html_content = f"""
     <!DOCTYPE html>
@@ -1593,6 +1858,7 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                 <div class="d-flex align-items-center gap-2 flex-wrap">
                     <a href="/" class="btn btn-outline-light btn-sm px-3 active"><i class="fa-solid fa-house me-1"></i> {tr("nav_dashboard", current_lang)}</a>
                     <a href="/reports" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-calendar-days me-1"></i> {tr("nav_reports", current_lang)}</a>
+                    <a href="/reports/matrix" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-table-cells me-1"></i> {tr("nav_matrix", current_lang)}</a>
                     <a href="/summary" class="btn btn-light btn-sm px-3 fw-semibold"><i class="fa-solid fa-chart-pie me-1"></i> {tr("nav_summary", current_lang)}</a>
                     {lang_switcher_html(current_lang)}
                     <a href="/logout" class="btn btn-danger btn-sm px-3 ms-1"><i class="fa-solid fa-right-from-bracket me-1"></i> {tr("nav_logout", current_lang)}</a>
@@ -1853,6 +2119,7 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                                         <tr>
                                             <th class="ps-3">{tr("dev_col_key", current_lang)}</th>
                                             <th>{tr("dev_col_name", current_lang)}</th>
+                                            <th>{tr("dev_col_last_seen", current_lang)}</th>
                                             <th class="text-end pe-3">{tr("action", current_lang)}</th>
                                         </tr>
                                     </thead>
@@ -2075,7 +2342,7 @@ async def import_employees(file: UploadFile = File(...), drh_session: str = Cook
             except Exception:
                 pass
         print(f"Erreur lors de l'importation Excel : {e}")
-        return RedirectResponse(url=f"/?error=Erreur+de+lecture+du+fichier:+{str(e)}", status_code=303)
+        return RedirectResponse(url=f"/?error={quote('Erreur de lecture du fichier: ' + str(e))}", status_code=303)
 
 
 # --- ROUTES GESTION DES HORAIRES ---
@@ -2176,7 +2443,7 @@ async def add_device_manual(device_key: str = Form(...), friendly_name: str = Fo
             except Exception:
                 pass
         print(f"Erreur ajout manuel terminal : {e}")
-        return RedirectResponse(url=f"/?error=Erreur+lors+de+l'ajout+du+terminal:+{str(e)}", status_code=303)
+        return RedirectResponse(url=f"/?error={quote('Erreur lors de l ajout du terminal: ' + str(e))}", status_code=303)
 
 
 @app.post("/devices/rename")
@@ -2211,7 +2478,7 @@ async def rename_device(device_key: str = Form(...), friendly_name: str = Form(.
     return RedirectResponse(url="/", status_code=303)
 
 
-@app.get("/devices/delete/{device_key}")
+@app.get("/devices/delete/{device_key:path}")
 async def delete_device(device_key: str, drh_session: str = Cookie(None)):
     role = get_session_role(drh_session)
     if not role:
@@ -2324,13 +2591,10 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                 LEFT JOIN employees e ON l.badge_or_card_id = e.badge_or_card_id
                 LEFT JOIN work_schedules s ON e.schedule_id = s.id
                 WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
+                ORDER BY l.punch_timestamp ASC
             """
 
-            params = [unknown_label, extended_start_date, extended_end_date]
-
-            base_query += " ORDER BY l.punch_timestamp ASC"
-
-            cursor.execute(base_query, tuple(params))
+            cursor.execute(base_query, (unknown_label, extended_start_date, extended_end_date))
             raw_logs = cursor.fetchall()
 
             grouped = group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date, end_date)
@@ -2383,26 +2647,24 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
             del_id = row['check_out_id'] if row['check_out_id'] else row['check_in_id']
 
             shift = row["shift"]
-            tolerance, is_overnight = shift["tolerance"], shift["is_overnight"]
-            sched_start_dt, sched_end_dt = shift["start"], shift["end"]
-            max_arrival_dt = sched_start_dt + timedelta(minutes=tolerance)
+            compliance = evaluate_shift_compliance(check_in, check_out, shift)
 
-            if not check_in or not check_out or check_in == check_out:
-                if check_in and check_in <= max_arrival_dt:
-                    arr_badge = f'<span class="badge bg-success text-white">{check_in_str}</span>'
+            if not compliance["is_complete"]:
+                if compliance["is_arrival_valid"]:
+                    arr_badge = f'<span class="badge bg-success text-white">{esc(check_in_str)}</span>'
                 else:
-                    arr_badge = f'<span class="badge bg-danger text-white">{tr("late", current_lang)} ({check_in_str})</span>'
+                    arr_badge = f'<span class="badge bg-danger text-white">{tr("late", current_lang)} ({esc(check_in_str)})</span>'
 
                 report_rows_html += f"""
                             <tr>
                                 <td><strong>{row['punch_date']}</strong></td>
-                                <td><code>{row['badge_or_card_id']}</code></td>
-                                <td class="text-start ps-4 fw-semibold">{emp_name}</td>
+                                <td><code>{esc(row['badge_or_card_id'])}</code></td>
+                                <td class="text-start ps-4 fw-semibold">{esc(emp_name)}</td>
                                 <td>{arr_badge}</td>
                                 <td><span class="text-muted fst-italic">{tr("missing", current_lang)}</span></td>
                                 <td>-</td>
                                 <td>-</td>
-                                <td><span class="badge bg-secondary">{dev_display}</span></td>
+                                <td><span class="badge bg-secondary">{esc(dev_display)}</span></td>
                                 <td><span class="badge bg-warning text-dark">{tr("absent_inc", current_lang)}</span></td>
                                 <td class="no-print">
                                     <a href="/reports/delete/{del_id}" class="btn btn-sm btn-outline-danger" title="{tr("action", current_lang)}" onclick="return confirm('{tr("punch_del_confirm", current_lang)}');"><i class="fa-solid fa-trash"></i></a>
@@ -2411,9 +2673,8 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                 """
                 continue
 
-            check_out_dt = check_out + timedelta(days=1) if (is_overnight and check_out < check_in) else check_out
             service_seconds, overtime_seconds = compute_service_and_overtime(
-                check_in, check_out, sched_start_dt, sched_end_dt, is_overnight
+                check_in, check_out, shift["start"], shift["end"], shift["is_overnight"]
             )
             work_duration = format_duration_hm(service_seconds)
             overtime_duration = format_duration_hm(overtime_seconds) if overtime_seconds > 0 else "0h 00m"
@@ -2423,20 +2684,17 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                 else '<span class="text-muted small">0h 00m</span>'
             )
 
-            is_arrival_valid = check_in <= max_arrival_dt
-            is_departure_valid = check_out_dt >= sched_end_dt
-
-            if is_arrival_valid:
-                arr_badge = f'<span class="badge bg-success text-white">{check_in_str}</span>'
+            if compliance["is_arrival_valid"]:
+                arr_badge = f'<span class="badge bg-success text-white">{esc(check_in_str)}</span>'
             else:
-                arr_badge = f'<span class="badge bg-danger text-white">{tr("late", current_lang)} ({check_in_str})</span>'
+                arr_badge = f'<span class="badge bg-danger text-white">{tr("late", current_lang)} ({esc(check_in_str)})</span>'
 
-            if is_departure_valid:
-                dep_badge = f'<span class="badge bg-success text-white">{check_out_str}</span>'
+            if compliance["is_departure_valid"]:
+                dep_badge = f'<span class="badge bg-success text-white">{esc(check_out_str)}</span>'
             else:
-                dep_badge = f'<span class="badge bg-warning text-dark">{tr("early_leave", current_lang)} ({check_out_str})</span>'
+                dep_badge = f'<span class="badge bg-warning text-dark">{tr("early_leave", current_lang)} ({esc(check_out_str)})</span>'
 
-            if is_arrival_valid and is_departure_valid:
+            if compliance["is_compliant"]:
                 global_status = f'<span class="badge bg-success text-white">{tr("present_ok", current_lang)}</span>'
             else:
                 global_status = f'<span class="badge bg-danger text-white">{tr("non_compliant", current_lang)}</span>'
@@ -2444,13 +2702,13 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
             report_rows_html += f"""
                             <tr>
                                 <td><strong>{row['punch_date']}</strong></td>
-                                <td><code>{row['badge_or_card_id']}</code></td>
-                                <td class="text-start ps-4 fw-semibold">{emp_name}</td>
+                                <td><code>{esc(row['badge_or_card_id'])}</code></td>
+                                <td class="text-start ps-4 fw-semibold">{esc(emp_name)}</td>
                                 <td>{arr_badge}</td>
                                 <td>{dep_badge}</td>
                                 <td><strong>{work_duration}</strong></td>
                                 <td>{ot_badge}</td>
-                                <td><span class="badge bg-light text-dark border">{dev_display}</span></td>
+                                <td><span class="badge bg-light text-dark border">{esc(dev_display)}</span></td>
                                 <td>{global_status}</td>
                                 <td class="no-print">
                                     <a href="/reports/delete/{del_id}" class="btn btn-sm btn-outline-danger" title="{tr("action", current_lang)}" onclick="return confirm('{tr("punch_del_confirm", current_lang)}');"><i class="fa-solid fa-trash"></i></a>
@@ -2467,10 +2725,10 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
     device_options = f'<option value="ALL">{tr("all_terminals", current_lang)}</option>'
     for d in devices:
         selected = 'selected' if device_id == d['key'] else ''
-        device_options += f'<option value="{d["key"]}" {selected}>{d["name"]}</option>'
+        device_options += f'<option value="{esc(d["key"])}" {selected}>{esc(d["name"])}</option>'
 
-    dev_param = f"&device_id={device_id}" if device_id else ""
-    export_excel_url = f"/reports/export/excel?start_date={start_date}&end_date={end_date}{dev_param}"
+    dev_param = f"&device_id={quote(device_id, safe='')}" if device_id else ""
+    export_excel_url = f"/reports/export/excel?start_date={quote(start_date)}&end_date={quote(end_date)}{dev_param}"
 
     html_content = f"""
     <!DOCTYPE html>
@@ -2575,6 +2833,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                 <div class="d-flex align-items-center gap-2 flex-wrap">
                     <a href="/" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-house me-1"></i> {tr("nav_dashboard", current_lang)}</a>
                     <a href="/reports" class="btn btn-light btn-sm px-3 fw-semibold"><i class="fa-solid fa-calendar-days me-1"></i> {tr("nav_reports", current_lang)}</a>
+                    <a href="/reports/matrix" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-table-cells me-1"></i> {tr("nav_matrix", current_lang)}</a>
                     <a href="/summary" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-chart-pie me-1"></i> {tr("nav_summary", current_lang)}</a>
                     {lang_switcher_html(current_lang)}
                     <a href="/logout" class="btn btn-danger btn-sm px-3 ms-1"><i class="fa-solid fa-right-from-bracket me-1"></i> {tr("nav_logout", current_lang)}</a>
@@ -2591,11 +2850,11 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                     <form method="GET" action="/reports" class="row g-3">
                         <div class="col-md-4">
                             <label class="form-label text-secondary small fw-bold">{tr("start_date", current_lang)}</label>
-                            <input type="date" class="form-control" name="start_date" value="{start_date}" required>
+                            <input type="date" class="form-control" name="start_date" value="{esc(start_date)}" required>
                         </div>
                         <div class="col-md-4">
                             <label class="form-label text-secondary small fw-bold">{tr("end_date", current_lang)}</label>
-                            <input type="date" class="form-control" name="end_date" value="{end_date}" required>
+                            <input type="date" class="form-control" name="end_date" value="{esc(end_date)}" required>
                         </div>
                         <div class="col-md-2">
                             <label class="form-label text-secondary small fw-bold">{tr("terminal", current_lang)}</label>
@@ -2690,10 +2949,9 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
                 LEFT JOIN employees e ON l.badge_or_card_id = e.badge_or_card_id
                 LEFT JOIN work_schedules s ON e.schedule_id = s.id
                 WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
+                ORDER BY l.punch_timestamp ASC
             """
-            params = [unknown_label, extended_start_date, extended_end_date]
-            base_query += " ORDER BY l.punch_timestamp ASC"
-            cursor.execute(base_query, tuple(params))
+            cursor.execute(base_query, (unknown_label, extended_start_date, extended_end_date))
             raw_logs = cursor.fetchall()
         conn.close()
 
@@ -2717,23 +2975,24 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
 
             p_date = info['punch_date'] if isinstance(info['punch_date'], date) else date.today()
             shift = info["shift"]
-            tolerance, is_overnight = shift["tolerance"], shift["is_overnight"]
-            sched_start_dt, sched_end_dt = shift["start"], shift["end"]
+            compliance = evaluate_shift_compliance(cin, cout, shift)
 
-            if not cin or not cout or cin == cout:
+            if not compliance["is_complete"]:
                 work_duration = "-"
                 overtime_duration = "-"
                 status = tr("absent_inc", current_lang)
             else:
-                cout_dt = cout + timedelta(days=1) if (is_overnight and cout < cin) else cout
                 service_seconds, overtime_seconds = compute_service_and_overtime(
-                    cin, cout, sched_start_dt, sched_end_dt, is_overnight
+                    cin, cout, shift["start"], shift["end"], shift["is_overnight"]
                 )
                 work_duration = format_duration_hm(service_seconds)
                 overtime_duration = format_duration_hm(overtime_seconds)
-                max_arr = sched_start_dt + timedelta(minutes=tolerance)
-                if cin <= max_arr and cout_dt >= sched_end_dt:
+                if compliance["is_compliant"]:
                     status = tr("present_ok", current_lang)
+                elif not compliance["is_arrival_valid"]:
+                    status = tr("late", current_lang)
+                elif not compliance["is_departure_valid"]:
+                    status = tr("early_leave", current_lang)
                 else:
                     status = tr("non_compliant", current_lang)
 
@@ -2772,6 +3031,453 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
                 pass
         print(f"Erreur export Excel : {e}")
         return RedirectResponse(url="/reports", status_code=303)
+
+
+@app.get("/reports/matrix", response_class=HTMLResponse)
+async def attendance_matrix_report(
+    request: Request,
+    start_date: str = None,
+    end_date: str = None,
+    department: str = None,
+    search: str = None,
+    drh_session: str = Cookie(None),
+    lang: str = Cookie(None)
+):
+    role = get_session_role(drh_session)
+    if not role:
+        return RedirectResponse(url="/login", status_code=303)
+    if role == "supervisor":
+        return RedirectResponse(url="/supervisor", status_code=303)
+    if role == "viewer":
+        return RedirectResponse(url="/viewer-export", status_code=303)
+
+    current_lang = get_lang(request, lang)
+    today = date.today()
+    if not start_date:
+        start_date = today.replace(day=1).isoformat()
+    if not end_date:
+        last_day = calendar.monthrange(today.year, today.month)[1]
+        end_date = today.replace(day=last_day).isoformat()
+
+    selected_dept = (department or "").strip()
+    search_val = (search or "").strip()
+
+    days_list, emp_matrix, s_date, e_date, departments_list, holidays_map = (
+        [],
+        [],
+        _parse_iso_date(start_date),
+        _parse_iso_date(end_date),
+        [],
+        {},
+    )
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cursor:
+            days_list, emp_matrix, s_date, e_date, departments_list, holidays_map = build_monthly_matrix_data(
+                cursor,
+                start_date,
+                end_date,
+                tr("unknown", current_lang),
+                department_filter=selected_dept,
+                search_filter=search_val,
+            )
+        conn.close()
+    except Exception as e:
+        if conn:
+            try:
+                conn.rollback()
+                conn.close()
+            except Exception:
+                pass
+        print(f"Erreur matrice mensuelle : {e}")
+
+    num_cols = max(1, len(days_list))
+    day_headers_parts = []
+    for d in days_list:
+        is_holiday = d in holidays_map
+        is_sunday = d.weekday() == 6
+        th_cls = "day-col"
+        title_attr = d.isoformat()
+        if is_holiday:
+            th_cls += " th-holiday"
+            title_attr = f"{d.isoformat()} - {holidays_map[d]}"
+        elif is_sunday:
+            th_cls += " th-sunday"
+            title_attr = f"{d.isoformat()} - {tr('mat_leg_sunday', current_lang)}"
+        day_headers_parts.append(f'<th class="{th_cls}" title="{esc(title_attr)}">{d.day}</th>')
+    day_headers_html = "".join(day_headers_parts)
+
+    c1 = max(1, num_cols // 3)
+    c2 = max(1, num_cols // 3)
+    c3 = max(1, num_cols - c1 - c2)
+
+    blocks_html = ""
+    for emp in emp_matrix:
+        cells_html = ""
+        for d in days_list:
+            rec = emp["days"].get(d)
+            is_holiday = d in holidays_map
+            is_sunday = d.weekday() == 6
+            is_ontime = bool(rec and rec.get("is_ontime"))
+
+            # Priorité des couleurs : Jour férié > Dimanche > À l'heure > Standard
+            cell_classes = ["punch-cell"]
+            cell_title = d.isoformat()
+            if is_holiday:
+                cell_classes.append("cell-holiday")
+                cell_title = f"{d.isoformat()} ({holidays_map[d]})"
+            elif is_sunday:
+                cell_classes.append("cell-sunday")
+                cell_title = f"{d.isoformat()} ({tr('mat_leg_sunday', current_lang)})"
+            elif is_ontime:
+                cell_classes.append("cell-ontime")
+                cell_title = f"{d.isoformat()} ({tr('mat_leg_ontime', current_lang)})"
+            elif not rec:
+                cell_classes.append("empty-cell")
+
+            cls_str = " ".join(cell_classes)
+            if rec:
+                in_t = esc(rec["in"])
+                out_t = esc(rec["out"]) if rec["out"] else "&nbsp;"
+                cells_html += f'<td class="{cls_str}" title="{esc(cell_title)}"><div>{in_t}</div><div>{out_t}</div></td>'
+            else:
+                cells_html += f'<td class="{cls_str}" title="{esc(cell_title)}">&nbsp;<br>&nbsp;</td>'
+
+        emp_key = f"{emp['badge']}_{emp['name']}"
+        blocks_html += f"""
+            <tr class="emp-meta-row emp-block-row"
+                data-emp-key="{esc(emp_key)}"
+                data-badge="{esc(str(emp['badge']).lower())}"
+                data-name="{esc(emp['name'].lower())}"
+                data-dept="{esc(emp['department'].lower())}">
+                <td colspan="{c1}" class="text-start ps-2"><strong>{tr("mat_badge", current_lang)}</strong> {esc(emp['badge'])}</td>
+                <td colspan="{c2}" class="text-start ps-2"><strong>{tr("mat_name", current_lang)}</strong> {esc(emp['name'])}</td>
+                <td colspan="{c3}" class="text-start ps-2"><strong>{tr("mat_dept", current_lang)}</strong> {esc(emp['department'])}</td>
+            </tr>
+            <tr class="emp-times-row emp-block-row"
+                data-emp-key="{esc(emp_key)}"
+                data-badge="{esc(str(emp['badge']).lower())}"
+                data-name="{esc(emp['name'].lower())}"
+                data-dept="{esc(emp['department'].lower())}">
+                {cells_html}
+            </tr>
+        """
+
+    if not emp_matrix:
+        blocks_html = f'<tr><td colspan="{num_cols}" class="text-center py-4 text-muted">{tr("rep_none", current_lang)}</td></tr>'
+
+    dept_options_html = f'<option value="">{tr("mat_all_depts", current_lang)}</option>'
+    for dept_name in departments_list:
+        sel = "selected" if dept_name == selected_dept else ""
+        dept_options_html += f'<option value="{esc(dept_name)}" {sel}>{esc(dept_name)}</option>'
+
+    export_url = (
+        f"/reports/matrix/export/excel?start_date={quote(s_date.isoformat())}"
+        f"&end_date={quote(e_date.isoformat())}"
+        f"&department={quote(selected_dept)}"
+        f"&search={quote(search_val)}"
+    )
+
+    html_content = f"""
+    <!DOCTYPE html>
+    <html lang="{current_lang}">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>{tr("mat_page_title", current_lang)}</title>
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+        <style>
+            body {{ background-color: #f4f5f7; font-family: 'Segoe UI', Tahoma, sans-serif; }}
+            .navbar {{ background: linear-gradient(135deg, #232527 0%, #3A3D40 100%) !important; border-bottom: 3px solid #D71920; }}
+            .matrix-sheet {{ background: #fff; padding: 18px; border-radius: 10px; box-shadow: 0 4px 10px rgba(0,0,0,.05); }}
+            .matrix-table {{ width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 11px; }}
+            .matrix-table th, .matrix-table td {{ border: 1px solid #333; padding: 3px 2px; text-align: center; vertical-align: middle; }}
+            .matrix-table th.day-col {{ background: #f1f5f9; font-weight: 700; font-size: 11px; }}
+            .matrix-table th.th-sunday {{ background: #f8d7da !important; color: #842029 !important; }}
+            .matrix-table th.th-holiday {{ background: #fff3cd !important; color: #664d03 !important; }}
+            .emp-meta-row td {{ background: #eef2f6; font-size: 11px; padding: 4px 6px; border-top: 2px solid #111; }}
+            .punch-cell {{ line-height: 1.25; font-family: Consolas, monospace; font-size: 10.5px; height: 34px; }}
+            .cell-ontime {{ background-color: #d1e7dd !important; color: #0f5132 !important; font-weight: 700; }}
+            .cell-sunday {{ background-color: #f8d7da !important; color: #842029 !important; }}
+            .cell-holiday {{ background-color: #fff3cd !important; color: #664d03 !important; }}
+            .legend-item {{
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                padding: 4px 10px;
+                border-radius: 6px;
+                border: 1px solid #cbd5e1;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            @media print {{
+                @page {{ size: A4 landscape; margin: 6mm; }}
+                .no-print {{ display: none !important; }}
+                body {{ background: #fff !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+                .matrix-sheet {{ box-shadow: none !important; padding: 0 !important; }}
+                .matrix-table {{ font-size: 9px; }}
+                .punch-cell {{ font-size: 8.5px; height: 28px; padding: 1px; }}
+            }}
+        </style>
+    </head>
+    <body>
+        <nav class="navbar navbar-dark shadow-sm py-3 no-print">
+            <div class="container-fluid px-4">
+                <span class="navbar-brand mb-0 h5 fw-bold"><i class="fa-solid fa-table-cells me-2"></i> {tr("mat_header", current_lang)}</span>
+                <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <a href="/" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-house me-1"></i> {tr("nav_dashboard", current_lang)}</a>
+                    <a href="/reports" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-calendar-days me-1"></i> {tr("nav_reports", current_lang)}</a>
+                    <a href="/reports/matrix" class="btn btn-light btn-sm px-3 fw-semibold"><i class="fa-solid fa-table-cells me-1"></i> {tr("nav_matrix", current_lang)}</a>
+                    <a href="/summary" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-chart-pie me-1"></i> {tr("nav_summary", current_lang)}</a>
+                    {lang_switcher_html(current_lang)}
+                    <a href="/logout" class="btn btn-danger btn-sm px-3 ms-1"><i class="fa-solid fa-right-from-bracket me-1"></i> {tr("nav_logout", current_lang)}</a>
+                </div>
+            </div>
+        </nav>
+
+        <div class="container-fluid px-4 my-4">
+            <div class="card shadow-sm mb-3 no-print">
+                <div class="card-body p-3">
+                    <form method="GET" action="/reports/matrix" class="row g-2 align-items-end">
+                        <div class="col-md-2">
+                            <label class="form-label small fw-bold">{tr("start_date", current_lang)}</label>
+                            <input type="date" class="form-control form-control-sm" name="start_date" value="{esc(s_date.isoformat())}" required>
+                        </div>
+                        <div class="col-md-2">
+                            <label class="form-label small fw-bold">{tr("end_date", current_lang)}</label>
+                            <input type="date" class="form-control form-control-sm" name="end_date" value="{esc(e_date.isoformat())}" required>
+                        </div>
+                        <div class="col-md-2">
+                            <label class="form-label small fw-bold">{tr("emp_dept", current_lang)}</label>
+                            <select class="form-select form-select-sm" id="matrixDeptFilter" name="department">
+                                {dept_options_html}
+                            </select>
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label small fw-bold">{tr("mat_search_label", current_lang)}</label>
+                            <input type="text" class="form-control form-control-sm" id="matrixSearchInput" name="search" value="{esc(search_val)}" placeholder="{tr("mat_search_ph", current_lang)}">
+                        </div>
+                        <div class="col-md-3 d-flex flex-wrap gap-1 justify-content-md-end">
+                            <button type="submit" class="btn btn-primary btn-sm"><i class="fa-solid fa-magnifying-glass me-1"></i> {tr("filter_btn", current_lang)}</button>
+                            <a href="/reports/matrix" class="btn btn-outline-secondary btn-sm">{tr("mat_reset", current_lang)}</a>
+                            <a href="{export_url}" id="matrixExcelBtn" class="btn btn-success btn-sm fw-semibold"><i class="fa-solid fa-file-excel me-1"></i> {tr("export_excel", current_lang)}</a>
+                            <button type="button" onclick="window.print();" class="btn btn-outline-dark btn-sm fw-semibold"><i class="fa-solid fa-print me-1"></i> {tr("print_pdf", current_lang)}</button>
+                        </div>
+                    </form>
+
+                    <!-- Légende des couleurs -->
+                    <div class="d-flex flex-wrap align-items-center gap-2 mt-3 pt-2 border-top">
+                        <span class="small fw-bold text-muted me-1">{tr("mat_legend", current_lang)}</span>
+                        <span class="legend-item cell-ontime">
+                            <i class="fa-solid fa-circle-check"></i> {tr("mat_leg_ontime", current_lang)}
+                        </span>
+                        <span class="legend-item cell-sunday">
+                            <i class="fa-solid fa-calendar-xmark"></i> {tr("mat_leg_sunday", current_lang)}
+                        </span>
+                        <span class="legend-item cell-holiday">
+                            <i class="fa-solid fa-star"></i> {tr("mat_leg_holiday", current_lang)}
+                        </span>
+                        <span class="legend-item bg-white text-dark">
+                            <i class="fa-regular fa-clock"></i> {tr("mat_leg_other", current_lang)}
+                        </span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="matrix-sheet">
+                <h5 class="text-center fw-bold mb-2">{tr("mat_sheet_title", current_lang)}</h5>
+                <div class="d-flex justify-content-between small mb-2 px-1">
+                    <div><strong>{tr("mat_period", current_lang)}</strong> {esc(s_date.isoformat())} ~ {esc(e_date.isoformat())}</div>
+                    <div><strong>{tr("mat_edit_date", current_lang)}</strong> {esc(today.isoformat())}</div>
+                </div>
+                <div class="table-responsive">
+                    <table class="matrix-table">
+                        <thead>
+                            <tr>{day_headers_html}</tr>
+                        </thead>
+                        <tbody id="matrixTableBody">
+                            {blocks_html}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <script>
+            document.addEventListener("DOMContentLoaded", function () {{
+                const searchInput = document.getElementById("matrixSearchInput");
+                const deptSelect = document.getElementById("matrixDeptFilter");
+                const rows = Array.from(document.querySelectorAll(".emp-block-row"));
+
+                function filterMatrixLive() {{
+                    const q = (searchInput ? searchInput.value : "").toLowerCase().trim();
+                    const d = (deptSelect ? deptSelect.value : "").toLowerCase().trim();
+
+                    rows.forEach(trEl => {{
+                        const badge = trEl.dataset.badge || "";
+                        const name = trEl.dataset.name || "";
+                        const dept = trEl.dataset.dept || "";
+
+                        const matchSearch = !q || badge.includes(q) || name.includes(q);
+                        const matchDept = !d || dept === d;
+                        trEl.style.display = (matchSearch && matchDept) ? "" : "none";
+                    }});
+                }}
+
+                if (searchInput) searchInput.addEventListener("input", filterMatrixLive);
+                if (deptSelect) deptSelect.addEventListener("change", filterMatrixLive);
+            }});
+        </script>
+    </body>
+    </html>
+    """
+    return HTMLResponse(content=html_content)
+
+
+@app.get("/reports/matrix/export/excel")
+async def export_matrix_excel(
+    request: Request,
+    start_date: str = None,
+    end_date: str = None,
+    department: str = None,
+    search: str = None,
+    drh_session: str = Cookie(None),
+    lang: str = Cookie(None)
+):
+    role = get_session_role(drh_session)
+    if not role:
+        return RedirectResponse(url="/login", status_code=303)
+
+    current_lang = get_lang(request, lang)
+    today = date.today()
+    if not start_date:
+        start_date = today.replace(day=1).isoformat()
+    if not end_date:
+        last_day = calendar.monthrange(today.year, today.month)[1]
+        end_date = today.replace(day=last_day).isoformat()
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cursor:
+            days_list, emp_matrix, s_date, e_date, _, holidays_map = build_monthly_matrix_data(
+                cursor,
+                start_date,
+                end_date,
+                tr("unknown", current_lang),
+                department_filter=(department or "").strip(),
+                search_filter=(search or "").strip(),
+            )
+        conn.close()
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Grille_Mensuelle"
+
+        num_cols = max(3, len(days_list))
+        thin = Side(border_style="thin", color="333333")
+        thick = Side(border_style="medium", color="000000")
+        grid_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        header_fill = PatternFill("solid", fgColor="EEF2F6")
+        day_fill = PatternFill("solid", fgColor="D9E1F2")
+        ontime_fill = PatternFill("solid", fgColor="D1E7DD")
+        sunday_fill = PatternFill("solid", fgColor="F8D7DA")
+        holiday_fill = PatternFill("solid", fgColor="FFF3CD")
+
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=num_cols)
+        ws.cell(1, 1, tr("mat_sheet_title", current_lang)).font = Font(bold=True, size=14)
+        ws.cell(1, 1).alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[1].height = 24
+
+        mid_col = num_cols // 2
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=mid_col)
+        ws.cell(2, 1, f"{tr('mat_period', current_lang)} {s_date.isoformat()} ~ {e_date.isoformat()}").font = Font(bold=True, size=10)
+        ws.merge_cells(start_row=2, start_column=mid_col + 1, end_row=2, end_column=num_cols)
+        c_edit = ws.cell(2, mid_col + 1, f"{tr('mat_edit_date', current_lang)} {today.isoformat()}")
+        c_edit.font = Font(bold=True, size=10)
+        c_edit.alignment = Alignment(horizontal="right")
+
+        ws.row_dimensions[3].height = 20
+        for idx, d in enumerate(days_list, start=1):
+            cell = ws.cell(3, idx, d.day)
+            cell.font = Font(bold=True, size=9)
+            if d in holidays_map:
+                cell.fill = holiday_fill
+            elif d.weekday() == 6:
+                cell.fill = sunday_fill
+            else:
+                cell.fill = day_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = grid_border
+            ws.column_dimensions[get_column_letter(idx)].width = 6.2
+
+        c1 = max(1, num_cols // 3)
+        c2 = max(1, num_cols // 3)
+
+        cur_row = 4
+        for emp in emp_matrix:
+            ws.row_dimensions[cur_row].height = 18
+            ws.merge_cells(start_row=cur_row, start_column=1, end_row=cur_row, end_column=c1)
+            ws.merge_cells(start_row=cur_row, start_column=c1 + 1, end_row=cur_row, end_column=c1 + c2)
+            ws.merge_cells(start_row=cur_row, start_column=c1 + c2 + 1, end_row=cur_row, end_column=num_cols)
+
+            ws.cell(cur_row, 1, f"{tr('mat_badge', current_lang)} {emp['badge']}")
+            ws.cell(cur_row, c1 + 1, f"{tr('mat_name', current_lang)} {emp['name']}")
+            ws.cell(cur_row, c1 + c2 + 1, f"{tr('mat_dept', current_lang)} {emp['department']}")
+
+            for col_i in range(1, num_cols + 1):
+                cell = ws.cell(cur_row, col_i)
+                cell.font = Font(bold=True, size=9)
+                cell.fill = header_fill
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+                cell.border = Border(left=thin, right=thin, top=thick, bottom=thin)
+
+            cur_row += 1
+            ws.row_dimensions[cur_row].height = 28
+            for idx, d in enumerate(days_list, start=1):
+                rec = emp["days"].get(d)
+                val = f"{rec['in']}\n{rec['out']}".strip() if rec else ""
+                cell = ws.cell(cur_row, idx, val)
+                cell.font = Font(size=8.5, bold=bool(rec and rec.get("is_ontime")))
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                cell.border = grid_border
+
+                if d in holidays_map:
+                    cell.fill = holiday_fill
+                elif d.weekday() == 6:
+                    cell.fill = sunday_fill
+                elif rec and rec.get("is_ontime"):
+                    cell.fill = ontime_fill
+
+            cur_row += 1
+
+        ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+
+        output = io.BytesIO()
+        wb.save(output)
+        output.seek(0)
+
+        filename = f"Grille_Presence_{s_date.isoformat()}_au_{e_date.isoformat()}.xlsx"
+        return StreamingResponse(
+            output,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={filename}"}
+        )
+    except Exception as e:
+        if conn:
+            try:
+                conn.rollback()
+                conn.close()
+            except Exception:
+                pass
+        print(f"Erreur export matrice Excel : {e}")
+        return RedirectResponse(url="/reports/matrix", status_code=303)
 
 
 @app.get("/summary", response_class=HTMLResponse)
@@ -2851,37 +3557,28 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                 cin = sorted_ts[0][1]
                 cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
                 shift = info["shift"]
-                tolerance, is_overnight = shift["tolerance"], shift["is_overnight"]
-                sched_start_dt, sched_end_dt = shift["start"], shift["end"]
+                compliance = evaluate_shift_compliance(cin, cout, shift)
 
-                if not cin or not cout or cin == cout:
+                if not compliance["is_complete"]:
                     emp_stats[badge]["absent_days"] += 1
                 else:
-                    max_arrival_dt = sched_start_dt + timedelta(minutes=tolerance)
-                    is_arr_valid = cin <= max_arrival_dt
-
-                    if is_arr_valid:
+                    if compliance["is_arrival_valid"]:
                         emp_stats[badge]["present_days"] += 1
                     else:
                         emp_stats[badge]["late_days"] += 1
                         emp_stats[badge]["present_days"] += 1
 
                     srv_secs, ot_secs = compute_service_and_overtime(
-                        cin, cout, sched_start_dt, sched_end_dt, is_overnight
+                        cin, cout, shift["start"], shift["end"], shift["is_overnight"]
                     )
                     emp_stats[badge]["service_seconds"] += srv_secs
                     emp_stats[badge]["overtime_seconds"] += ot_secs
 
             for badge, data in emp_stats.items():
                 srv_secs = data["service_seconds"]
-                s_hrs = srv_secs // 3600
-                s_mins = (srv_secs % 3600) // 60
-                formatted_service = f"0 h {s_mins:02d} min" if s_hrs == 0 else f"{s_hrs}h {s_mins:02d} min"
-
                 ot_secs = data["overtime_seconds"]
-                o_hrs = ot_secs // 3600
-                o_mins = (ot_secs % 3600) // 60
-                formatted_overtime = f"0 h {o_mins:02d} min" if o_hrs == 0 else f"{o_hrs}h {o_mins:02d} min"
+                formatted_service = format_duration_hm(srv_secs)
+                formatted_overtime = format_duration_hm(ot_secs)
 
                 base_sal, ot_sal = compute_salary_breakdown(
                     srv_secs, ot_secs, data["hourly_rate"], data["overtime_multiplier"]
@@ -2926,7 +3623,7 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
             )
             summary_table_rows += f"""
                                 <tr>
-                                    <td class="text-start ps-4 fw-semibold">{row['employee']}</td>
+                                    <td class="text-start ps-4 fw-semibold">{esc(row['employee'])}</td>
                                     <td><span class="badge bg-success bg-opacity-10 text-success">{row['present_days']}</span></td>
                                     <td><span class="badge bg-danger bg-opacity-10 text-danger">{row['absent_days']}</span></td>
                                     <td><span class="badge bg-warning bg-opacity-20 text-dark">{row['late_days']}</span></td>
@@ -2943,7 +3640,7 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                                 </tr>
         """
 
-    export_summary_url = f"/summary/export/excel?start_date={start_date}&end_date={end_date}"
+    export_summary_url = f"/summary/export/excel?start_date={quote(start_date)}&end_date={quote(end_date)}"
 
     html_content = f"""
     <!DOCTYPE html>
@@ -3048,6 +3745,7 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                 <div class="d-flex align-items-center gap-2 flex-wrap">
                     <a href="/" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-house me-1"></i> {tr("nav_dashboard", current_lang)}</a>
                     <a href="/reports" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-calendar-days me-1"></i> {tr("nav_reports", current_lang)}</a>
+                    <a href="/reports/matrix" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-table-cells me-1"></i> {tr("nav_matrix", current_lang)}</a>
                     <a href="/summary" class="btn btn-light btn-sm px-3 fw-semibold"><i class="fa-solid fa-chart-pie me-1"></i> {tr("nav_summary", current_lang)}</a>
                     {lang_switcher_html(current_lang)}
                     <a href="/logout" class="btn btn-danger btn-sm px-3 ms-1"><i class="fa-solid fa-right-from-bracket me-1"></i> {tr("nav_logout", current_lang)}</a>
@@ -3064,11 +3762,11 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                     <form method="GET" action="/summary" class="row g-3">
                         <div class="col-md-5">
                             <label class="form-label text-secondary small fw-bold">{tr("start_date", current_lang)}</label>
-                            <input type="date" class="form-control" name="start_date" value="{start_date}" required>
+                            <input type="date" class="form-control" name="start_date" value="{esc(start_date)}" required>
                         </div>
                         <div class="col-md-5">
                             <label class="form-label text-secondary small fw-bold">{tr("end_date", current_lang)}</label>
-                            <input type="date" class="form-control" name="end_date" value="{end_date}" required>
+                            <input type="date" class="form-control" name="end_date" value="{esc(end_date)}" required>
                         </div>
                         <div class="col-md-2 d-flex align-items-end">
                             <button type="submit" class="btn btn-success w-100 py-2 fw-semibold shadow-sm"><i class="fa-solid fa-magnifying-glass me-1"></i> {tr("filter_btn", current_lang)}</button>
@@ -3186,21 +3884,19 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
             cin = sorted_ts[0][1]
             cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
             shift = info["shift"]
-            tolerance, is_overnight = shift["tolerance"], shift["is_overnight"]
-            sched_start_dt, sched_end_dt = shift["start"], shift["end"]
+            compliance = evaluate_shift_compliance(cin, cout, shift)
 
-            if not cin or not cout or cin == cout:
+            if not compliance["is_complete"]:
                 emp_stats[badge]["absent_days"] += 1
             else:
-                max_arr = sched_start_dt + timedelta(minutes=tolerance)
-                if cin <= max_arr:
+                if compliance["is_arrival_valid"]:
                     emp_stats[badge]["present_days"] += 1
                 else:
                     emp_stats[badge]["late_days"] += 1
                     emp_stats[badge]["present_days"] += 1
 
                 srv_secs, ot_secs = compute_service_and_overtime(
-                    cin, cout, sched_start_dt, sched_end_dt, is_overnight
+                    cin, cout, shift["start"], shift["end"], shift["is_overnight"]
                 )
                 emp_stats[badge]["service_seconds"] += srv_secs
                 emp_stats[badge]["overtime_seconds"] += ot_secs
@@ -3322,7 +4018,7 @@ async def add_employee(
     return RedirectResponse(url="/", status_code=303)
 
 
-@app.get("/employees/delete/{badge_id}")
+@app.get("/employees/delete/{badge_id:path}")
 async def delete_employee(badge_id: str, drh_session: str = Cookie(None)):
     role = get_session_role(drh_session)
     if not role:
@@ -3353,7 +4049,7 @@ async def delete_employee(badge_id: str, drh_session: str = Cookie(None)):
     return RedirectResponse(url="/", status_code=303)
 
 
-@app.get("/employees/edit/{badge_id}", response_class=HTMLResponse)
+@app.get("/employees/edit/{badge_id:path}", response_class=HTMLResponse)
 async def edit_employee_page(request: Request, badge_id: str, drh_session: str = Cookie(None), lang: str = Cookie(None)):
     role = get_session_role(drh_session)
     if not role:
@@ -3397,11 +4093,12 @@ async def edit_employee_page(request: Request, badge_id: str, drh_session: str =
     sched_options_html = ""
     for s in schedules:
         sel = 'selected' if s['id'] in assigned_ids else ''
-        sched_options_html += f'<option value="{s["id"]}" {sel}>{s["name"]} ({str(s["start_time"])[:5]} - {str(s["end_time"])[:5]})</option>'
+        sched_options_html += f'<option value="{s["id"]}" {sel}>{esc(s["name"])} ({str(s["start_time"])[:5]} - {str(s["end_time"])[:5]})</option>'
 
     emp_rate_val = _coerce_float(employee.get('hourly_rate'), DEFAULT_HOURLY_RATE)
     emp_mult_val = _coerce_float(employee.get('overtime_multiplier'), DEFAULT_OT_MULTIPLIER)
     emp_curr_val = _coerce_currency(employee.get('salary_currency'), SALARY_CURRENCY)
+    badge_enc = quote(str(badge_id), safe='')
 
     html_content = f"""
     <!DOCTYPE html>
@@ -3434,25 +4131,25 @@ async def edit_employee_page(request: Request, badge_id: str, drh_session: str =
         <div class="container my-5" style="max-width: 600px;">
             <div class="card shadow-sm">
                 <div class="card-header bg-primary text-white py-3">
-                    <h5 class="mb-0 fs-6 fw-bold"><i class="fa-solid fa-user-gear me-2"></i> {tr("emp_edit_sub", current_lang)} {employee['first_name']} {employee['last_name']}</h5>
+                    <h5 class="mb-0 fs-6 fw-bold"><i class="fa-solid fa-user-gear me-2"></i> {tr("emp_edit_sub", current_lang)} {esc(employee['first_name'])} {esc(employee['last_name'])}</h5>
                 </div>
                 <div class="card-body p-4">
-                    <form action="/employees/update/{badge_id}" method="POST">
+                    <form action="/employees/update/{badge_enc}" method="POST">
                         <div class="mb-3">
                             <label class="form-label text-secondary small fw-bold">{tr("emp_badge", current_lang)}</label>
-                            <input type="text" class="form-control" name="badge_or_card_id" value="{employee['badge_or_card_id']}" required>
+                            <input type="text" class="form-control" name="badge_or_card_id" value="{esc(employee['badge_or_card_id'])}" required>
                         </div>
                         <div class="mb-3">
                             <label class="form-label text-secondary small fw-bold">{tr("emp_firstname", current_lang)}</label>
-                            <input type="text" class="form-control" name="first_name" value="{employee['first_name']}" required>
+                            <input type="text" class="form-control" name="first_name" value="{esc(employee['first_name'])}" required>
                         </div>
                         <div class="mb-3">
                             <label class="form-label text-secondary small fw-bold">{tr("emp_lastname", current_lang)}</label>
-                            <input type="text" class="form-control" name="last_name" value="{employee['last_name']}" required>
+                            <input type="text" class="form-control" name="last_name" value="{esc(employee['last_name'])}" required>
                         </div>
                         <div class="mb-3">
                             <label class="form-label text-secondary small fw-bold">{tr("emp_dept", current_lang)}</label>
-                            <input type="text" class="form-control" name="department" value="{employee.get('department') or ''}">
+                            <input type="text" class="form-control" name="department" value="{esc(employee.get('department') or '')}">
                         </div>
                         <div class="row">
                             <div class="col-md-6 mb-3">
@@ -3495,7 +4192,7 @@ async def edit_employee_page(request: Request, badge_id: str, drh_session: str =
     return HTMLResponse(content=html_content)
 
 
-@app.post("/employees/update/{old_badge_id}")
+@app.post("/employees/update/{old_badge_id:path}")
 async def update_employee(
     old_badge_id: str,
     badge_or_card_id: str = Form(...),
@@ -3580,6 +4277,7 @@ async def receive_attendance(request: Request):
         employee_no = "UNKNOWN"
         device_id = None
         punch_type = "IN"
+        data = None
 
         query_dev = request.query_params.get("dev")
         if query_dev:
@@ -3664,9 +4362,10 @@ async def receive_attendance(request: Request):
                 client_host = request.client.host if request.client else "UNKNOWN_IP"
             device_id = f"IP_{client_host}"
 
-        print(f"-> Pointage validé | Matricule : {employee_no} | Appareil : {device_id}")
+        # Utilise l'horodatage réel de l'événement Hikvision (support mode hors-ligne), sinon l'heure locale
+        event_punch_time = extract_event_timestamp(data, raw_text)
 
-        local_punch_time = datetime.now(ZoneInfo("Africa/Kinshasa")).replace(tzinfo=None)
+        print(f"-> Pointage validé | Matricule : {employee_no} | Appareil : {device_id} | Horodatage : {event_punch_time}")
 
         conn = get_db_connection()
         with conn.cursor() as cursor:
@@ -3682,8 +4381,9 @@ async def receive_attendance(request: Request):
                 """
                 INSERT INTO attendance_raw_logs (badge_or_card_id, punch_timestamp, device_id, punch_type)
                 VALUES (%s, %s, %s, %s)
+                ON CONFLICT (badge_or_card_id, punch_timestamp, device_id) DO NOTHING
                 """,
-                (employee_no, local_punch_time, device_id, punch_type)
+                (employee_no, event_punch_time, device_id, punch_type)
             )
             conn.commit()
         conn.close()
