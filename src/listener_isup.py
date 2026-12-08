@@ -12,7 +12,7 @@ import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
-# Ajoute dynamique du dossier parent dans le chemin Python
+# Ajout dynamique du dossier parent dans le chemin Python
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from fastapi import FastAPI, Request, Response, Form, Cookie, UploadFile, File
@@ -162,8 +162,9 @@ async def inject_global_design(request: Request, call_next):
 
     try:
         html = body.decode("utf-8")
-        if "</head>" in html.lower() and "time-attendance-design" not in html:
-            head_end = html.lower().rfind("</head>")
+        match = re.search(r"</head>", html, re.IGNORECASE)
+        if match and "time-attendance-design" not in html:
+            head_end = match.start()
             html = html[:head_end] + GLOBAL_DESIGN_CSS + html[head_end:]
         headers = dict(response.headers)
         headers.pop("content-length", None)
@@ -573,11 +574,20 @@ def login_lang_switcher_html(lang: str = "fr") -> str:
     """
 
 
+def _safe_referer(referer: str | None) -> str:
+    if not referer:
+        return "/"
+    cleaned = referer.strip()
+    if cleaned.startswith("/") and not cleaned.startswith("//"):
+        return cleaned
+    return "/"
+
+
 @app.get("/set-lang/{lang_code}")
 async def set_language(lang_code: str, request: Request):
     target_lang = lang_code.lower() if lang_code.lower() in ("fr", "en") else "fr"
-    referer = request.headers.get("referer") or "/"
-    response = RedirectResponse(url=referer, status_code=303)
+    target_url = _safe_referer(request.headers.get("referer"))
+    response = RedirectResponse(url=target_url, status_code=303)
     response.set_cookie(key="lang", value=target_lang, httponly=False, max_age=60 * 60 * 24 * 365)
     return response
 
@@ -681,35 +691,18 @@ def init_database_tables():
             """)
 
             if _table_exists(cursor, "employees"):
-                cursor.execute("""
-                    SELECT column_name
-                    FROM information_schema.columns
-                    WHERE table_schema = 'public' AND table_name = 'employees' AND column_name = 'hourly_rate'
-                """)
-                if not cursor.fetchone():
+                for col_name, col_def in [
+                    ("hourly_rate", "DOUBLE PRECISION DEFAULT 0"),
+                    ("overtime_multiplier", "DOUBLE PRECISION DEFAULT 1.5"),
+                    ("salary_currency", "VARCHAR(10) DEFAULT 'CDF'"),
+                ]:
                     cursor.execute("""
-                        ALTER TABLE employees ADD COLUMN hourly_rate DOUBLE PRECISION DEFAULT 0
-                    """)
-
-                cursor.execute("""
-                    SELECT column_name
-                    FROM information_schema.columns
-                    WHERE table_schema = 'public' AND table_name = 'employees' AND column_name = 'overtime_multiplier'
-                """)
-                if not cursor.fetchone():
-                    cursor.execute("""
-                        ALTER TABLE employees ADD COLUMN overtime_multiplier DOUBLE PRECISION DEFAULT 1.5
-                    """)
-
-                cursor.execute("""
-                    SELECT column_name
-                    FROM information_schema.columns
-                    WHERE table_schema = 'public' AND table_name = 'employees' AND column_name = 'salary_currency'
-                """)
-                if not cursor.fetchone():
-                    cursor.execute("""
-                        ALTER TABLE employees ADD COLUMN salary_currency VARCHAR(10) DEFAULT 'CDF'
-                    """)
+                        SELECT column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public' AND table_name = 'employees' AND column_name = %s
+                    """, (col_name,))
+                    if not cursor.fetchone():
+                        cursor.execute(f"ALTER TABLE employees ADD COLUMN {col_name} {col_def}")
 
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS attendance_raw_logs (
@@ -726,13 +719,13 @@ def init_database_tables():
                 DELETE FROM attendance_raw_logs a
                 USING attendance_raw_logs b
                 WHERE a.id > b.id
-                  AND a.badge_or_card_id = b.badge_or_card_id
-                  AND a.punch_timestamp = b.punch_timestamp
+                  AND COALESCE(a.badge_or_card_id, '') = COALESCE(b.badge_or_card_id, '')
+                  AND COALESCE(a.punch_timestamp::text, '') = COALESCE(b.punch_timestamp::text, '')
                   AND COALESCE(a.device_id, '') = COALESCE(b.device_id, '')
             """)
             cursor.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS uq_attendance_raw_logs_event
-                ON attendance_raw_logs (badge_or_card_id, punch_timestamp, device_id)
+                ON attendance_raw_logs (badge_or_card_id, punch_timestamp, COALESCE(device_id, ''))
             """)
 
             cursor.execute("""
@@ -846,6 +839,15 @@ def _coerce_float(val, default_v: float) -> float:
         return default_v
 
 
+def _coerce_int(val, default_v: int) -> int:
+    if val is None:
+        return default_v
+    try:
+        return int(val)
+    except Exception:
+        return default_v
+
+
 def _parse_iso_date(val: str) -> date:
     try:
         return date.fromisoformat(str(val).strip())
@@ -859,23 +861,23 @@ def is_overnight_schedule(start_t: time, end_t: time) -> bool:
 
 
 # Règles d'affectation des pointages aux horaires (ajustables)
-EARLY_ARRIVAL_WINDOW = timedelta(hours=4)   # arrivée acceptée jusqu'à 4h avant le début
-MAX_LATE_DEPARTURE = timedelta(hours=8)     # sortie acceptée jusqu'à 8h après la fin
-DUPLICATE_PUNCH_WINDOW = timedelta(minutes=5)  # double badgeage ignoré
+EARLY_ARRIVAL_WINDOW = timedelta(hours=4)        # arrivée acceptée jusqu'à 4h avant le début
+MAX_LATE_DEPARTURE = timedelta(hours=8)          # sortie acceptée jusqu'à 8h après la fin
+DUPLICATE_PUNCH_WINDOW = timedelta(minutes=5)    # double badgeage ignoré
 
 
 def build_shift(sched: dict, shift_date: date) -> dict:
     """Construit l'occurrence d'un horaire pour une date de début donnée."""
     st = _coerce_time(sched.get("start_time"), time(8, 0))
     et = _coerce_time(sched.get("end_time"), time(17, 0))
-    tol = sched.get("late_tolerance_minutes")
+    tol = _coerce_int(sched.get("late_tolerance_minutes"), 30)
     overnight = is_overnight_schedule(st, et)
     end_date = shift_date + timedelta(days=1) if overnight else shift_date
     return {
         "date": shift_date,
         "start": datetime.combine(shift_date, st),
         "end": datetime.combine(end_date, et),
-        "tolerance": 30 if tol is None else tol,
+        "tolerance": tol,
         "is_overnight": overnight,
     }
 
@@ -1100,8 +1102,7 @@ def build_monthly_matrix_data(
     - Liste ordonnée des dates de start_date à end_date (jusqu'à 31 jours)
     - Liste des départements distincts pour le filtre
     - Dictionnaire des jours fériés sur la période
-    - Pour chaque employé filtré, ses pointages et son statut de ponctualité par jour :
-      {"in": "07:55", "out": "17:05", "is_ontime": True}
+    - Pour chaque employé filtré, ses pointages et son statut de ponctualité par jour
     """
     s_date = _parse_iso_date(start_date_str)
     e_date = _parse_iso_date(end_date_str)
@@ -1117,7 +1118,6 @@ def build_monthly_matrix_data(
     holidays_map = load_holidays_map(cursor, s_date, days_list[-1] if days_list else e_date)
     emp_scheds_lookup = load_employee_schedules_map(cursor)
 
-    # Liste des départements existants pour alimenter le menu déroulant
     cursor.execute("""
         SELECT DISTINCT TRIM(department) AS dept
         FROM employees
@@ -1126,7 +1126,6 @@ def build_monthly_matrix_data(
     """)
     departments_list = [row["dept"] for row in cursor.fetchall()]
 
-    # Requête employés avec filtres département et recherche nom/matricule
     emp_sql = """
         SELECT badge_or_card_id, first_name, last_name, department
         FROM employees
@@ -1200,7 +1199,6 @@ def build_monthly_matrix_data(
         emp_name = f"{info.get('first_name') or ''} {info.get('last_name') or ''}".strip()
 
         if b not in matrix:
-            # Si un filtre est actif, on n'ajoute pas les badges inconnus qui ne correspondent pas aux critères
             if has_active_filter:
                 if clean_dept and emp_dept.strip() != clean_dept:
                     continue
@@ -1243,7 +1241,7 @@ def compute_service_and_overtime(
     """
     Calcule en secondes :
     - service_seconds : uniquement la durée effectuée DANS la plage [sched_start_dt, sched_end_dt].
-    - overtime_seconds : la durée effectuée EN DEHORS de la plage officielle (avant sched_start_dt et/ou après sched_end_dt).
+    - overtime_seconds : la durée effectuée EN DEHORS de la plage officielle.
     """
     check_out_dt = check_out
     if is_overnight and check_out_dt < check_in:
@@ -1252,12 +1250,10 @@ def compute_service_and_overtime(
     if check_out_dt <= check_in:
         return 0, 0
 
-    # 1) Heures de service : strictement bornées par [sched_start_dt, sched_end_dt]
     effective_start = max(check_in, sched_start_dt)
     effective_end = min(check_out_dt, sched_end_dt)
     service_seconds = max(0, int((effective_end - effective_start).total_seconds()))
 
-    # 2) Heures supplémentaires : dépassement avant l'heure de début + dépassement après l'heure de fin
     early_overtime = max(0, int((min(check_out_dt, sched_start_dt) - check_in).total_seconds()))
     late_overtime = max(0, int((check_out_dt - max(check_in, sched_end_dt)).total_seconds()))
     overtime_seconds = early_overtime + late_overtime
@@ -2274,7 +2270,7 @@ async def import_employees(file: UploadFile = File(...), drh_session: str = Cook
     conn = None
     try:
         contents = await file.read()
-        filename = file.filename.lower()
+        filename = (file.filename or "").lower()
 
         if filename.endswith('.csv'):
             df = pd.read_csv(io.BytesIO(contents))
@@ -3121,7 +3117,6 @@ async def attendance_matrix_report(
             is_sunday = d.weekday() == 6
             is_ontime = bool(rec and rec.get("is_ontime"))
 
-            # Priorité des couleurs : Jour férié > Dimanche > À l'heure > Standard
             cell_classes = ["punch-cell"]
             cell_title = d.isoformat()
             if is_holiday:
@@ -4244,6 +4239,11 @@ async def update_employee(
                     old_badge_id
                 )
             )
+            if new_badge != old_badge_id:
+                cursor.execute(
+                    "UPDATE attendance_raw_logs SET badge_or_card_id = %s WHERE badge_or_card_id = %s",
+                    (new_badge, old_badge_id)
+                )
             for sid in set(schedule_ids):
                 cursor.execute(
                     "INSERT INTO employee_schedules (badge_or_card_id, schedule_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
@@ -4381,7 +4381,7 @@ async def receive_attendance(request: Request):
                 """
                 INSERT INTO attendance_raw_logs (badge_or_card_id, punch_timestamp, device_id, punch_type)
                 VALUES (%s, %s, %s, %s)
-                ON CONFLICT (badge_or_card_id, punch_timestamp, device_id) DO NOTHING
+                ON CONFLICT (badge_or_card_id, punch_timestamp, COALESCE(device_id, '')) DO NOTHING
                 """,
                 (employee_no, event_punch_time, device_id, punch_type)
             )
