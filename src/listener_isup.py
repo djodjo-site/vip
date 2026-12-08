@@ -4263,6 +4263,49 @@ async def update_employee(
     return RedirectResponse(url="/", status_code=303)
 
 
+def _extract_identifier_from_payload(data, raw_text: str) -> str:
+    """
+    Extrait l'identifiant employé / badge / carte depuis la charge utile Hikvision
+    (priorité à employeeNoString / employeeNo, repli sur cardNo pour carte/empreinte).
+    """
+    def find_key(obj, key):
+        if isinstance(obj, dict):
+            if key in obj and obj[key] is not None and str(obj[key]).strip() != "":
+                return str(obj[key]).strip()
+            for _, v in obj.items():
+                res = find_key(v, key)
+                if res:
+                    return res
+        elif isinstance(obj, list):
+            for item in obj:
+                res = find_key(item, key)
+                if res:
+                    return res
+        return None
+
+    acs_event = data.get("AccessControllerEvent") if isinstance(data, dict) else None
+    if isinstance(acs_event, dict):
+        for k in ("employeeNoString", "employeeNo", "cardNo"):
+            if acs_event.get(k) is not None and str(acs_event.get(k)).strip() != "":
+                return str(acs_event.get(k)).strip()
+
+    if data is not None:
+        for key_candidate in ("employeeNoString", "employeeNo", "cardNo"):
+            val = find_key(data, key_candidate)
+            if val:
+                return val
+
+    for pattern in [
+        r'"(?:employeeNoString|employeeNo|cardNo)"\s*[:=]\s*["\']?([^"\'<>,\s]+)["\']?',
+        r'<(?:employeeNoString|employeeNo|cardNo)>([^<]+)</(?:employeeNoString|employeeNo|cardNo)>',
+    ]:
+        match = re.search(pattern, raw_text)
+        if match:
+            return match.group(1).strip()
+
+    return "UNKNOWN"
+
+
 @app.post("/api/v1/attendance-webhook")
 async def receive_attendance(request: Request):
     conn = None
@@ -4310,18 +4353,6 @@ async def receive_attendance(request: Request):
                     if val:
                         device_id = val
                         break
-
-            acs_event = data.get("AccessControllerEvent") if isinstance(data, dict) else None
-            if isinstance(acs_event, dict) and acs_event.get("employeeNoString") is not None and str(acs_event["employeeNoString"]).strip() != "":
-                employee_no = str(acs_event["employeeNoString"]).strip()
-            elif isinstance(acs_event, dict) and acs_event.get("employeeNo") is not None and str(acs_event["employeeNo"]).strip() != "":
-                employee_no = str(acs_event["employeeNo"]).strip()
-            else:
-                for key_candidate in ["employeeNoString", "employeeNo"]:
-                    val = find_key(data, key_candidate)
-                    if val:
-                        employee_no = val
-                        break
         except Exception as e:
             print(f"Erreur parsing JSON Hikvision : {e}")
 
@@ -4335,16 +4366,7 @@ async def receive_attendance(request: Request):
                     device_id = m_dev.group(1).strip()
                     break
 
-        if employee_no == "UNKNOWN":
-            for pattern in [
-                r'"(?:employeeNoString|employeeNo)"\s*[:=]\s*["\']?([^"\'<>,\s]+)["\']?',
-                r'<employeeNoString>([^<]+)</employeeNoString>',
-                r'<employeeNo>([^<]+)</employeeNo>'
-            ]:
-                match = re.search(pattern, raw_text)
-                if match:
-                    employee_no = match.group(1).strip()
-                    break
+        employee_no = _extract_identifier_from_payload(data, raw_text)
 
         if (
             employee_no == "UNKNOWN"
@@ -4352,6 +4374,7 @@ async def receive_attendance(request: Request):
             or len(employee_no) > 15
             or employee_no.startswith("18446744073609")
         ):
+            print(f"-> Pointage ignoré (identifiant={employee_no}, device={device_id})")
             return Response(content="<Response><statusString>IGNORED</statusString></Response>", media_type="application/xml", status_code=200)
 
         if not device_id:
@@ -4365,10 +4388,16 @@ async def receive_attendance(request: Request):
         # Utilise l'horodatage réel de l'événement Hikvision (support mode hors-ligne), sinon l'heure locale
         event_punch_time = extract_event_timestamp(data, raw_text)
 
-        print(f"-> Pointage validé | Matricule : {employee_no} | Appareil : {device_id} | Horodatage : {event_punch_time}")
+        print(f"-> Pointage validé | Matricule/Badge/Carte : {employee_no} | Appareil : {device_id} | Horodatage : {event_punch_time}")
 
         conn = get_db_connection()
         with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_attendance_raw_logs_event
+                ON attendance_raw_logs (badge_or_card_id, punch_timestamp, COALESCE(device_id, ''))
+                """
+            )
             cursor.execute(
                 """
                 INSERT INTO devices_mapping (device_key, friendly_name)
