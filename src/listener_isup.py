@@ -3993,11 +3993,13 @@ async def receive_attendance(request: Request):
         if query_dev:
             device_id = f"Terminal_{query_dev.strip()}"
 
-        json_match = re.search(r'\{[\s\S]*\}', raw_text)
-        json_str = json_match.group(0) if json_match else raw_text
+        # Identifiant du terminal : champs du niveau racine uniquement.
+        # (AccessControllerEvent.serialNo est le n° de l'événement, pas celui de l'appareil.)
+        DEVICE_KEYS = ["macAddress", "deviceID", "deviceSerialNo", "serialNumber", "shortSerialNumber", "deviceIpAddress", "ipAddress"]
 
         try:
-            data = json.loads(json_str)
+            # Décode le premier objet JSON seulement (ignore le reste du message multipart)
+            data, _ = json.JSONDecoder().raw_decode(raw_text[raw_text.index("{"):])
 
             def find_key(obj, key):
                 if isinstance(obj, dict):
@@ -4014,11 +4016,11 @@ async def receive_attendance(request: Request):
                             return res
                 return None
 
-            if not device_id:
-                for key_candidate in ["serialNo", "serialNumber", "deviceID", "deviceSerialNo", "macAddress", "ipAddress", "deviceIpAddress"]:
-                    val = find_key(data, key_candidate)
-                    if val:
-                        device_id = val
+            if not device_id and isinstance(data, dict):
+                for key_candidate in DEVICE_KEYS:
+                    val = data.get(key_candidate)
+                    if val is not None and str(val).strip():
+                        device_id = str(val).strip()
                         break
 
             acs_event = data.get("AccessControllerEvent") if isinstance(data, dict) else None
@@ -4036,11 +4038,11 @@ async def receive_attendance(request: Request):
             print(f"Erreur parsing JSON Hikvision : {e}")
 
         if not device_id:
-            for dev_pattern in [
-                r'"(?:serialNo|serialNumber|deviceID|deviceSerialNo|macAddress)"\s*[:=]\s*["\']?([^"\'<>,\s]+)["\']?',
-                r'<(?:serialNo|serialNumber|deviceID|macAddress)>([^<]+)</(?:serialNo|serialNumber|deviceID|macAddress)>'
-            ]:
-                m_dev = re.search(dev_pattern, raw_text)
+            for dev_key in DEVICE_KEYS:
+                m_dev = (
+                    re.search(r'"%s"\s*[:=]\s*"([^"]+)"' % dev_key, raw_text)
+                    or re.search(r'<%s>([^<]+)</%s>' % (dev_key, dev_key), raw_text)
+                )
                 if m_dev:
                     device_id = m_dev.group(1).strip()
                     break
@@ -4091,7 +4093,7 @@ async def receive_attendance(request: Request):
                 """
                 INSERT INTO attendance_raw_logs (badge_or_card_id, punch_timestamp, device_id, punch_type)
                 VALUES (%s, %s, %s, %s)
-                ON CONFLICT (badge_or_card_id, punch_timestamp, device_id) DO NOTHING
+                ON CONFLICT DO NOTHING
                 """,
                 (employee_no, event_punch_time, device_id, punch_type)
             )
